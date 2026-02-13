@@ -4578,9 +4578,12 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 		return nil, 0, errMaxAckPending
 	}
 
-	if o.hasSkipListPending() {
+	// NOTE: Untested patch — loop through stale skip list entries instead of
+	// returning ErrStoreMsgNotFound and sleeping at waitForMsgs. See GitHub issue.
+	for o.hasSkipListPending() {
 		seq := o.lss.seqs[0]
-		if len(o.lss.seqs) == 1 {
+		last := len(o.lss.seqs) == 1
+		if last {
 			o.sseq = o.lss.resume
 			o.lss = nil
 			o.updateSkipped(o.sseq)
@@ -4590,12 +4593,16 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 		}
 		pmsg := getJSPubMsgFromPool()
 		sm, err := o.mset.store.LoadMsg(seq, &pmsg.StoreMsg)
-		if sm == nil || err != nil {
-			pmsg.returnToPool()
-			pmsg = nil
+		if sm != nil && err == nil {
+			o.sseq++
+			return pmsg, 1, nil
 		}
+		pmsg.returnToPool()
 		o.sseq++
-		return pmsg, 1, err
+		// Stale entry (overwritten during delivery), try next.
+		if last {
+			break
+		}
 	}
 
 	var sseq uint64
@@ -5871,34 +5878,31 @@ func (o *consumer) selectStartingSeqNo() {
 					}
 				}
 			} else if o.cfg.DeliverPolicy == DeliverLastPerSubject {
-				// If our parent stream is set to max msgs per subject of 1 this is just
-				// a normal consumer at this point. We can avoid any heavy lifting.
-				o.mset.cfgMu.RLock()
-				mmp := o.mset.cfg.MaxMsgsPer
-				o.mset.cfgMu.RUnlock()
-				if mmp == 1 {
-					o.sseq = state.FirstSeq
+				// Build skip list for direct sequence delivery, avoiding
+				// expensive linear scans through sparse sequence ranges.
+				// Even with MaxMsgsPer == 1, the sequence range can be huge
+				// relative to the actual message count due to overwrites.
+				filters := make([]string, 0, len(o.subjf))
+				if o.subjf == nil {
+					filters = append(filters, o.cfg.FilterSubject)
 				} else {
-					filters := make([]string, 0, len(o.subjf))
-					if o.subjf == nil {
-						filters = append(filters, o.cfg.FilterSubject)
-					} else {
-						for _, filter := range o.subjf {
-							filters = append(filters, filter.subject)
-						}
+					for _, filter := range o.subjf {
+						filters = append(filters, filter.subject)
 					}
-
-					lss := &lastSeqSkipList{resume: state.LastSeq}
-					lss.seqs, _ = o.mset.store.MultiLastSeqs(filters, 0, 0)
-
-					if len(lss.seqs) == 0 {
-						o.sseq = state.LastSeq
-					} else {
-						o.sseq = lss.seqs[0]
-					}
-					// Assign skip list.
-					o.lss = lss
 				}
+
+				lss := &lastSeqSkipList{resume: state.LastSeq}
+				lss.seqs, _ = o.mset.store.MultiLastSeqs(filters, 0, 0)
+
+				if len(lss.seqs) == 0 {
+					o.sseq = state.LastSeq
+				} else {
+					// Start at FirstSeq so NumPending can take the fast path
+					// in filteredStateLocked (isAll && sseq <= FirstSeq).
+					o.sseq = state.FirstSeq
+				}
+				// Assign skip list.
+				o.lss = lss
 			} else if o.cfg.OptStartTime != nil {
 				// If we are here we are time based.
 				// TODO(dlc) - Once clustered can't rely on this.
